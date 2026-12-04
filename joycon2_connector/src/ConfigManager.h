@@ -4,10 +4,15 @@
 #include <fstream>
 #include <sstream>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <system_error>
 #include <Windows.h>
 #include <shlobj.h>
+#include "JoyConDecoder.h"
 #include "Logger.h"
 
 // GL/GR Button Mapping Configuration
@@ -53,15 +58,33 @@ struct DeviceSettings {
     bool useXboxEmulation = false;  // true = emulate Xbox 360 controller instead of DS4
 };
 
+enum class ControllerType {
+    SingleJoyCon = 1,
+    DualJoyCon = 2,
+    ProController = 3,
+    NSOGCController = 4
+};
+
+struct SavedDevice {
+    uint64_t bleAddress = 0;           // Primary address (Right Joy-Con for DualJoyCon)
+    uint64_t secondaryBleAddress = 0;  // Left Joy-Con address for DualJoyCon, 0 otherwise
+    ControllerType controllerType = ControllerType::SingleJoyCon;
+    JoyConSide side = JoyConSide::Left;
+    JoyConOrientation orientation = JoyConOrientation::Upright;
+    GyroSource gyroSource = GyroSource::Right;
+};
+
 struct AppConfig {
     ProControllerConfig proConfig;
     MouseConfig mouseConfig;
     VibrationConfig vibrationConfig;
     std::string language;  // "en", "zh", or "" (auto-detect)
     std::map<uint64_t, DeviceSettings> deviceSettings;  // per-device settings, keyed by BLE address
+    std::vector<SavedDevice> savedDevices;  // remembered controllers for reconnection
     float gyroSensitivity = 1.0f;  // DS4 gyro multiplier (1.0 = raw JoyCon2 values)
     bool minimizeToTray = false;  // Minimize to system tray on close instead of exiting
     bool autoCheckUpdate = true;  // Auto check for updates on startup (default on)
+    bool autoReconnect = true;  // Auto-reconnect remembered controllers on startup/disconnect
     bool suppressXboxWarning = false;  // Don't show Xbox emulation gyro warning
     bool nonWindows11WarningShown = false;  // Only show the Bluetooth rate warning once
 };
@@ -124,6 +147,66 @@ inline const char* ButtonMappingDisplayName(ButtonMapping mapping, bool xboxMode
     return xboxMode ? ButtonMappingXboxNames[index] : ButtonMappingNames[index];
 }
 
+inline std::string ControllerTypeToString(ControllerType type) {
+    switch (type) {
+    case ControllerType::SingleJoyCon:    return "SingleJoyCon";
+    case ControllerType::DualJoyCon:      return "DualJoyCon";
+    case ControllerType::ProController:   return "ProController";
+    case ControllerType::NSOGCController: return "NSOGCController";
+    default:                              return "SingleJoyCon";
+    }
+}
+
+inline ControllerType StringToControllerType(const std::string& str) {
+    if (str == "DualJoyCon") return ControllerType::DualJoyCon;
+    if (str == "ProController") return ControllerType::ProController;
+    if (str == "NSOGCController") return ControllerType::NSOGCController;
+    return ControllerType::SingleJoyCon;
+}
+
+inline std::string JoyConSideToString(JoyConSide side) {
+    return (side == JoyConSide::Right) ? "Right" : "Left";
+}
+
+inline JoyConSide StringToJoyConSide(const std::string& str) {
+    return (str == "Right") ? JoyConSide::Right : JoyConSide::Left;
+}
+
+inline std::string JoyConOrientationToString(JoyConOrientation orient) {
+    return (orient == JoyConOrientation::Sideways) ? "Sideways" : "Upright";
+}
+
+inline JoyConOrientation StringToJoyConOrientation(const std::string& str) {
+    return (str == "Sideways") ? JoyConOrientation::Sideways : JoyConOrientation::Upright;
+}
+
+inline std::string GyroSourceToString(GyroSource gyro) {
+    switch (gyro) {
+    case GyroSource::Both: return "Both";
+    case GyroSource::Left: return "Left";
+    case GyroSource::Right:
+    default:               return "Right";
+    }
+}
+
+inline GyroSource StringToGyroSource(const std::string& str) {
+    if (str == "Both") return GyroSource::Both;
+    if (str == "Left") return GyroSource::Left;
+    return GyroSource::Right;
+}
+
+inline std::string FormatBleAddress(uint64_t addr) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+        static_cast<unsigned>((addr >> 40) & 0xFF),
+        static_cast<unsigned>((addr >> 32) & 0xFF),
+        static_cast<unsigned>((addr >> 24) & 0xFF),
+        static_cast<unsigned>((addr >> 16) & 0xFF),
+        static_cast<unsigned>((addr >> 8) & 0xFF),
+        static_cast<unsigned>(addr & 0xFF));
+    return buf;
+}
+
 // Simple JSON serialization
 inline std::string ConfigToJSON(const AppConfig& config) {
     std::ostringstream oss;
@@ -156,6 +239,7 @@ inline std::string ConfigToJSON(const AppConfig& config) {
     oss << "  \"language\": \"" << config.language << "\",\n";
     oss << "  \"minimizeToTray\": " << (config.minimizeToTray ? "true" : "false") << ",\n";
     oss << "  \"autoCheckUpdate\": " << (config.autoCheckUpdate ? "true" : "false") << ",\n";
+    oss << "  \"autoReconnect\": " << (config.autoReconnect ? "true" : "false") << ",\n";
     oss << "  \"suppressXboxWarning\": " << (config.suppressXboxWarning ? "true" : "false") << ",\n";
     oss << "  \"nonWindows11WarningShown\": " << (config.nonWindows11WarningShown ? "true" : "false") << ",\n";
     oss << "  \"deviceSettings\": [\n";
@@ -166,6 +250,19 @@ inline std::string ConfigToJSON(const AppConfig& config) {
         if (dsIdx + 1 < config.deviceSettings.size()) oss << ",";
         oss << "\n";
         dsIdx++;
+    }
+    oss << "  ],\n";
+    oss << "  \"savedDevices\": [\n";
+    for (size_t i = 0; i < config.savedDevices.size(); ++i) {
+        const auto& sd = config.savedDevices[i];
+        oss << "    { \"addr\": \"" << sd.bleAddress
+            << "\", \"secondaryAddr\": \"" << sd.secondaryBleAddress
+            << "\", \"type\": \"" << ControllerTypeToString(sd.controllerType)
+            << "\", \"side\": \"" << JoyConSideToString(sd.side)
+            << "\", \"orientation\": \"" << JoyConOrientationToString(sd.orientation)
+            << "\", \"gyroSource\": \"" << GyroSourceToString(sd.gyroSource) << "\" }";
+        if (i + 1 < config.savedDevices.size()) oss << ",";
+        oss << "\n";
     }
     oss << "  ]\n";
     oss << "}";
@@ -283,6 +380,9 @@ inline bool JSONToConfig(const std::string& json, AppConfig& config) {
     // Parse autoCheckUpdate
     config.autoCheckUpdate = ExtractJsonBool(json, "autoCheckUpdate", true);
 
+    // Parse autoReconnect
+    config.autoReconnect = ExtractJsonBool(json, "autoReconnect", true);
+
     // Parse suppressXboxWarning
     config.suppressXboxWarning = ExtractJsonBool(json, "suppressXboxWarning", false);
 
@@ -317,6 +417,46 @@ inline bool JSONToConfig(const std::string& json, AppConfig& config) {
         }
     }
 
+    // Parse savedDevices
+    config.savedDevices.clear();
+    auto sdPos = json.find("\"savedDevices\"");
+    if (sdPos != std::string::npos) {
+        auto sdArrStart = json.find('[', sdPos);
+        auto sdArrEnd = json.find(']', sdArrStart);
+        if (sdArrStart != std::string::npos && sdArrEnd != std::string::npos) {
+            std::string sdArrStr = json.substr(sdArrStart, sdArrEnd - sdArrStart + 1);
+            size_t sdObjPos = 0;
+            while ((sdObjPos = sdArrStr.find('{', sdObjPos)) != std::string::npos) {
+                auto sdObjEnd = sdArrStr.find('}', sdObjPos);
+                if (sdObjEnd == std::string::npos) break;
+                std::string sdObjStr = sdArrStr.substr(sdObjPos, sdObjEnd - sdObjPos + 1);
+                std::string addrStr = ExtractJsonString(sdObjStr, "addr");
+                if (!addrStr.empty()) {
+                    try {
+                        SavedDevice sd;
+                        sd.bleAddress = std::stoull(addrStr);
+                        std::string secStr = ExtractJsonString(sdObjStr, "secondaryAddr");
+                        if (!secStr.empty()) sd.secondaryBleAddress = std::stoull(secStr);
+                        sd.controllerType = StringToControllerType(ExtractJsonString(sdObjStr, "type"));
+                        sd.side = StringToJoyConSide(ExtractJsonString(sdObjStr, "side"));
+                        sd.orientation = StringToJoyConOrientation(ExtractJsonString(sdObjStr, "orientation"));
+                        sd.gyroSource = StringToGyroSource(ExtractJsonString(sdObjStr, "gyroSource"));
+
+                        bool valid = (sd.bleAddress != 0);
+                        if (sd.controllerType == ControllerType::DualJoyCon) {
+                            valid = valid && sd.secondaryBleAddress != 0 &&
+                                    sd.secondaryBleAddress != sd.bleAddress;
+                        }
+                        if (valid) {
+                            config.savedDevices.push_back(sd);
+                        }
+                    } catch (...) {}
+                }
+                sdObjPos = sdObjEnd + 1;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -329,6 +469,7 @@ public:
 
     AppConfig config;
     const std::filesystem::path configFile;
+    mutable std::mutex configMutex;
 
     bool Load() {
         MigrateLegacyConfig();
@@ -340,10 +481,17 @@ public:
         std::stringstream ss;
         ss << file.rdbuf();
         APP_LOG_DEBUG("Config loaded from %s", configFile.string().c_str());
+        std::lock_guard<std::mutex> lock(configMutex);
         return JSONToConfig(ss.str(), config);
     }
 
     void Save() {
+        std::string jsonStr;
+        { 
+            std::lock_guard<std::mutex> lock(configMutex);
+            jsonStr = ConfigToJSON(config);
+        }
+
         std::error_code ec;
         const auto configDirectory = configFile.parent_path();
         if (!configDirectory.empty()) {
@@ -357,7 +505,7 @@ public:
 
         std::ofstream file(configFile);
         if (file.is_open()) {
-            file << ConfigToJSON(config);
+            file << jsonStr;
             file.close();
             APP_LOG_DEBUG("Config saved to %s", configFile.string().c_str());
         } else {
@@ -366,6 +514,7 @@ public:
     }
 
     void EnsureDefaults() {
+        std::lock_guard<std::mutex> lock(configMutex);
         if (config.proConfig.layouts.empty()) {
             GLGRLayout defaultLayout;
             defaultLayout.name = "Layout 1";
@@ -378,13 +527,83 @@ public:
 
     // Get per-device settings (creates default entry if not found)
     DeviceSettings& GetDeviceSettings(uint64_t bleAddr) {
+        std::lock_guard<std::mutex> lock(configMutex);
         return config.deviceSettings[bleAddr];
     }
 
     // Update per-device settings and persist
     void SaveDeviceSettings(uint64_t bleAddr, const DeviceSettings& settings) {
-        config.deviceSettings[bleAddr] = settings;
+        {
+            std::lock_guard<std::mutex> lock(configMutex);
+            config.deviceSettings[bleAddr] = settings;
+        }
         Save();
+    }
+
+    std::vector<SavedDevice> GetSavedDevicesCopy() const {
+        std::lock_guard<std::mutex> lock(configMutex);
+        return config.savedDevices;
+    }
+
+    std::optional<SavedDevice> FindSavedDeviceByAddress(uint64_t bleAddr) const {
+        if (bleAddr == 0) return std::nullopt;
+        std::lock_guard<std::mutex> lock(configMutex);
+        for (const auto& d : config.savedDevices) {
+            if (d.bleAddress == bleAddr ||
+                (d.secondaryBleAddress != 0 && d.secondaryBleAddress == bleAddr)) {
+                return d;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool HasSavedDevices() const {
+        std::lock_guard<std::mutex> lock(configMutex);
+        return !config.savedDevices.empty();
+    }
+
+    void UpsertSavedDevice(const SavedDevice& dev) {
+        if (dev.bleAddress == 0) return;
+        if (dev.controllerType == ControllerType::DualJoyCon &&
+            (dev.secondaryBleAddress == 0 || dev.secondaryBleAddress == dev.bleAddress)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(configMutex);
+            auto overlaps = [&dev](const SavedDevice& existing) {
+                if (existing.bleAddress == dev.bleAddress) return true;
+                if (existing.secondaryBleAddress != 0 && existing.secondaryBleAddress == dev.bleAddress) return true;
+                if (dev.secondaryBleAddress != 0) {
+                    if (existing.bleAddress == dev.secondaryBleAddress) return true;
+                    if (existing.secondaryBleAddress != 0 && existing.secondaryBleAddress == dev.secondaryBleAddress) return true;
+                }
+                return false;
+            };
+            config.savedDevices.erase(
+                std::remove_if(config.savedDevices.begin(), config.savedDevices.end(), overlaps),
+                config.savedDevices.end());
+            config.savedDevices.push_back(dev);
+        }
+        Save();
+    }
+
+    void RemoveSavedDevice(uint64_t primaryBleAddr) {
+        if (primaryBleAddr == 0) return;
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lock(configMutex);
+            auto oldSize = config.savedDevices.size();
+            config.savedDevices.erase(
+                std::remove_if(config.savedDevices.begin(), config.savedDevices.end(),
+                    [primaryBleAddr](const SavedDevice& d) {
+                        return d.bleAddress == primaryBleAddr;
+                    }),
+                config.savedDevices.end());
+            removed = (config.savedDevices.size() != oldSize);
+        }
+        if (removed) {
+            Save();
+        }
     }
 
 private:

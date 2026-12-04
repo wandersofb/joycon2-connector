@@ -15,6 +15,8 @@
 #include <condition_variable>
 #include <string>
 #include <algorithm>
+#include <chrono>
+#include <unordered_map>
 #include <Windows.h>
 
 // Vibration callback context passed to ViGEm as UserData
@@ -198,11 +200,24 @@ inline VOID CALLBACK X360VibrationCallback(
     HandleVibrationOutput(static_cast<VibrationContext*>(UserData), LargeMotor, SmallMotor);
 }
 
-enum class ControllerType {
-    SingleJoyCon = 1,
-    DualJoyCon = 2,
-    ProController = 3,
-    NSOGCController = 4
+enum class SavedDeviceState {
+    Connected,
+    PartialRightConnected,
+    PartialLeftConnected,
+    Connecting,
+    WaitingReconnect,
+    Offline
+};
+
+struct PartialDualConnection {
+    uint64_t primaryBleAddress = 0;
+    ConnectedJoyCon rightJoyCon;
+    ConnectedJoyCon leftJoyCon;
+    bool hasRight = false;
+    bool hasLeft = false;
+    GyroSource gyroSource = GyroSource::Right;
+    winrt::event_token connectionStatusToken{};
+    std::shared_ptr<InputCallbackGate> callbackGate = std::make_shared<InputCallbackGate>();
 };
 
 struct PlayerConfig {
@@ -239,6 +254,7 @@ struct SingleJoyConPlayer {
     // Vibration context for ViGEm callback
     std::unique_ptr<VibrationContext> vibCtx;
     winrt::event_token inputChangedToken{};
+    winrt::event_token connectionStatusToken{};
     std::shared_ptr<InputCallbackGate> inputCallbackGate = std::make_shared<InputCallbackGate>();
     // Interpolation state for high-frequency mouse output
     std::atomic<float> pendingDX{ 0.0f };
@@ -256,24 +272,26 @@ struct SingleJoyConPlayer {
     SingleJoyConPlayer(SingleJoyConPlayer&& o) noexcept
         : joycon(std::move(o.joycon)), ds4Controller(o.ds4Controller),
           side(o.side), orientation(o.orientation),
+          swapABXY(o.swapABXY), isXboxMode(o.isXboxMode), bleAddress(o.bleAddress),
           mouseMode(o.mouseMode), wasChatPressed(o.wasChatPressed),
           lastOpticalX(o.lastOpticalX), lastOpticalY(o.lastOpticalY),
           firstOpticalRead(o.firstOpticalRead), scrollAccumulator(o.scrollAccumulator),
           mb4Pressed(o.mb4Pressed), mb5Pressed(o.mb5Pressed),
           leftBtnPressed(o.leftBtnPressed), rightBtnPressed(o.rightBtnPressed),
-           middleBtnPressed(o.middleBtnPressed), accumX(o.accumX), accumY(o.accumY),
-           vibCtx(std::move(o.vibCtx)),
-           inputChangedToken(o.inputChangedToken), inputCallbackGate(std::move(o.inputCallbackGate)),
-           pendingDX(o.pendingDX.load()), pendingDY(o.pendingDY.load()),
+          middleBtnPressed(o.middleBtnPressed), accumX(o.accumX), accumY(o.accumY),
+          vibCtx(std::move(o.vibCtx)),
+          inputChangedToken(o.inputChangedToken), connectionStatusToken(o.connectionStatusToken),
+          inputCallbackGate(std::move(o.inputCallbackGate)),
+          pendingDX(o.pendingDX.load()), pendingDY(o.pendingDY.load()),
           newReportReady(o.newReportReady.load()), mouseInterpolActive(o.mouseInterpolActive.load()),
           lastBLETimestamp(o.lastBLETimestamp),
           reportIntervalMs(o.reportIntervalMs.load()),
-          bleTimestampInitialized(o.bleTimestampInitialized),
-          isXboxMode(o.isXboxMode) {}
+          bleTimestampInitialized(o.bleTimestampInitialized) {}
     SingleJoyConPlayer& operator=(SingleJoyConPlayer&& o) noexcept {
         if (this != &o) {
             joycon = std::move(o.joycon); ds4Controller = o.ds4Controller;
             side = o.side; orientation = o.orientation;
+            swapABXY = o.swapABXY; isXboxMode = o.isXboxMode; bleAddress = o.bleAddress;
             mouseMode = o.mouseMode; wasChatPressed = o.wasChatPressed;
             lastOpticalX = o.lastOpticalX; lastOpticalY = o.lastOpticalY;
             firstOpticalRead = o.firstOpticalRead; scrollAccumulator = o.scrollAccumulator;
@@ -282,13 +300,13 @@ struct SingleJoyConPlayer {
             middleBtnPressed = o.middleBtnPressed; accumX = o.accumX; accumY = o.accumY;
             vibCtx = std::move(o.vibCtx);
             inputChangedToken = o.inputChangedToken;
+            connectionStatusToken = o.connectionStatusToken;
             inputCallbackGate = std::move(o.inputCallbackGate);
             pendingDX.store(o.pendingDX.load()); pendingDY.store(o.pendingDY.load());
             newReportReady.store(o.newReportReady.load()); mouseInterpolActive.store(o.mouseInterpolActive.load());
             lastBLETimestamp = o.lastBLETimestamp;
             reportIntervalMs.store(o.reportIntervalMs.load());
             bleTimestampInitialized = o.bleTimestampInitialized;
-            isXboxMode = o.isXboxMode;
         }
         return *this;
     }
@@ -314,6 +332,8 @@ struct DualJoyConPlayer {
     std::unique_ptr<VibrationContext> vibCtx;
     winrt::event_token leftInputChangedToken{};
     winrt::event_token rightInputChangedToken{};
+    winrt::event_token leftConnectionStatusToken{};
+    winrt::event_token rightConnectionStatusToken{};
     std::shared_ptr<InputCallbackGate> inputCallbackGate = std::make_shared<InputCallbackGate>();
 };
 
@@ -328,6 +348,7 @@ struct ProControllerPlayer {
     uint64_t bleAddress = 0;
     winrt::event_token inputChangedToken{};
     std::shared_ptr<InputCallbackGate> inputCallbackGate = std::make_shared<InputCallbackGate>();
+    winrt::event_token connectionStatusToken{};
 };
 
 // Button mapping application
@@ -488,23 +509,214 @@ public:
         return inst;
     }
 
-    int GetPlayerCount() const {
-        return (int)(singlePlayers.size() + dualPlayers.size() + proPlayers.size());
+    std::unique_lock<std::mutex> LockPlayersList() const {
+        return std::unique_lock<std::mutex>(playersListMutex);
     }
 
-    // Player data accessors for UI
+    int GetPlayerCount() const {
+        std::lock_guard<std::mutex> lock(playersListMutex);
+        return GetPlayerCountUnlocked();
+    }
+
+    // Player data accessors for UI (caller must hold LockPlayersList())
     std::vector<std::unique_ptr<SingleJoyConPlayer>>& GetSinglePlayers() { return singlePlayers; }
     std::vector<std::unique_ptr<DualJoyConPlayer>>& GetDualPlayers() { return dualPlayers; }
     std::vector<ProControllerPlayer>& GetProPlayers() { return proPlayers; }
 
+    void InitializeAutoReconnect() {
+        DeviceManager::Instance().ConfigureReconnectListener(
+            [this](uint64_t bleAddress) {
+                return ShouldAutoReconnectAddress(bleAddress);
+            },
+            [this](ConnectedJoyCon cj) {
+                HandleReconnectedController(std::move(cj));
+            },
+            [this](uint64_t bleAddress, ConnectionError error) {
+                HandleReconnectFailure(bleAddress, std::move(error));
+            });
+        SyncReconnectListener();
+    }
+
+    void SyncReconnectListener() {
+        if (shuttingDown.load(std::memory_order_acquire)) {
+            DeviceManager::Instance().SetReconnectListenerEnabled(false);
+            return;
+        }
+        bool autoEnabled = false;
+        {
+            std::lock_guard<std::mutex> cfgLock(ConfigManager::Instance().configMutex);
+            autoEnabled = ConfigManager::Instance().config.autoReconnect;
+        }
+        bool manualActive = HasActiveManualReconnect();
+        bool shouldListen = (autoEnabled && HasOfflineSavedDevices()) || manualActive;
+        DeviceManager::Instance().SetReconnectListenerEnabled(shouldListen);
+    }
+
+    void TickReconnectListener() {
+        bool expired = false;
+        {
+            std::lock_guard<std::mutex> lock(reconnectStateMutex);
+            if (manualReconnectTargetAddr != 0 &&
+                std::chrono::steady_clock::now() >= manualReconnectDeadline) {
+                manualReconnectTargetAddr = 0;
+                expired = true;
+            }
+        }
+        if (expired) {
+            SyncReconnectListener();
+        }
+    }
+
+    void ProcessPendingDisconnects() {
+        std::vector<uint64_t> addresses;
+        {
+            std::lock_guard<std::mutex> lock(disconnectQueueMutex);
+            if (pendingDisconnects.empty()) return;
+            addresses.swap(pendingDisconnects);
+        }
+        std::sort(addresses.begin(), addresses.end());
+        addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            if (shuttingDown.load(std::memory_order_acquire)) return;
+            for (uint64_t addr : addresses) {
+                HandleDisconnectedAddressUnlocked(addr);
+            }
+        }
+        SyncReconnectListener();
+    }
+
+    void StartManualReconnect(uint64_t primaryBleAddr) {
+        auto saved = ConfigManager::Instance().FindSavedDeviceByAddress(primaryBleAddr);
+        if (!saved) return;
+        {
+            std::lock_guard<std::mutex> lock(reconnectStateMutex);
+            reconnectCooldownUntil.erase(saved->bleAddress);
+            lastReconnectErrors.erase(saved->bleAddress);
+            if (saved->secondaryBleAddress != 0) {
+                reconnectCooldownUntil.erase(saved->secondaryBleAddress);
+                lastReconnectErrors.erase(saved->secondaryBleAddress);
+            }
+            manualReconnectTargetAddr = saved->bleAddress;
+            manualReconnectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        }
+        SyncReconnectListener();
+    }
+
+    void CancelManualReconnect(uint64_t primaryBleAddr) {
+        bool cleared = false;
+        {
+            std::lock_guard<std::mutex> lock(reconnectStateMutex);
+            if (manualReconnectTargetAddr == primaryBleAddr) {
+                manualReconnectTargetAddr = 0;
+                cleared = true;
+            }
+        }
+        if (cleared) SyncReconnectListener();
+    }
+
+    void DisconnectPartialDual(uint64_t primaryBleAddr) {
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            RemovePartialDualUnlocked(primaryBleAddr, std::chrono::seconds(15));
+        }
+        SyncReconnectListener();
+    }
+
+    void ForgetSavedDevice(uint64_t primaryBleAddr) {
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            RemovePartialDualUnlocked(primaryBleAddr, std::chrono::seconds(0));
+            {
+                std::lock_guard<std::mutex> lock(reconnectStateMutex);
+                if (manualReconnectTargetAddr == primaryBleAddr) {
+                    manualReconnectTargetAddr = 0;
+                }
+            }
+            ConfigManager::Instance().RemoveSavedDevice(primaryBleAddr);
+        }
+        SyncReconnectListener();
+    }
+
+    bool IsSavedDeviceConnected(const SavedDevice& dev) const {
+        std::lock_guard<std::mutex> lock(playersListMutex);
+        return IsSavedDeviceConnectedUnlocked(dev);
+    }
+
+    bool IsManualReconnectTarget(uint64_t primaryBleAddr) const {
+        if (primaryBleAddr == 0) return false;
+        std::lock_guard<std::mutex> lock(reconnectStateMutex);
+        return manualReconnectTargetAddr == primaryBleAddr &&
+               std::chrono::steady_clock::now() < manualReconnectDeadline;
+    }
+
+    SavedDeviceState GetSavedDeviceState(const SavedDevice& dev) const {
+        if (IsSavedDeviceConnected(dev)) {
+            return SavedDeviceState::Connected;
+        }
+        bool hasPartialRight = false;
+        bool hasPartialLeft = false;
+        bool manualActive = false;
+        {
+            std::lock_guard<std::mutex> lock(reconnectStateMutex);
+            auto it = partialDualConnections.find(dev.bleAddress);
+            if (it != partialDualConnections.end()) {
+                hasPartialRight = it->second.hasRight;
+                hasPartialLeft = it->second.hasLeft;
+            }
+            manualActive = (manualReconnectTargetAddr == dev.bleAddress &&
+                            std::chrono::steady_clock::now() < manualReconnectDeadline);
+        }
+        if (hasPartialRight) return SavedDeviceState::PartialRightConnected;
+        if (hasPartialLeft) return SavedDeviceState::PartialLeftConnected;
+
+        auto& dm = DeviceManager::Instance();
+        if (dm.IsAddressConnecting(dev.bleAddress) ||
+            (dev.secondaryBleAddress != 0 && dm.IsAddressConnecting(dev.secondaryBleAddress))) {
+            return SavedDeviceState::Connecting;
+        }
+        bool autoEnabled = false;
+        {
+            std::lock_guard<std::mutex> cfgLock(ConfigManager::Instance().configMutex);
+            autoEnabled = ConfigManager::Instance().config.autoReconnect;
+        }
+        if ((autoEnabled && dm.IsReconnectListenerRunning()) || manualActive) {
+            return SavedDeviceState::WaitingReconnect;
+        }
+        return SavedDeviceState::Offline;
+    }
+
+    uint64_t GetPendingDualRightAddress() const {
+        std::lock_guard<std::mutex> lock(playerOperationsMutex);
+        return pendingDualRight.bleAddress;
+    }
+
     // Add a Single JoyCon player from async scan result
     bool AddSingleJoyCon(ConnectedJoyCon cj, JoyConSide side, JoyConOrientation orientation,
-                         ConnectionError* error = nullptr) {
-        std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+                         ConnectionError* error = nullptr, bool saveDevice = true) {
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            ok = AddSingleJoyConUnlocked(std::move(cj), side, orientation, error, saveDevice);
+        }
+        if (ok) SyncReconnectListener();
+        return ok;
+    }
+
+private:
+    bool AddSingleJoyConUnlocked(ConnectedJoyCon cj, JoyConSide side, JoyConOrientation orientation,
+                                 ConnectionError* error, bool saveDevice) {
         if (error) *error = {};
         if (shuttingDown.load(std::memory_order_acquire))
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::StorePlayer);
+        if (IsAddressConnected(cj.bleAddress)) {
+            APP_LOG_WARNING("Single Joy-Con address %llu is already active", cj.bleAddress);
+            return ReportConnectionError(error, ConnectionErrorKind::Internal,
+                ConnectionErrorStage::StorePlayer, "Controller already connected");
+        }
+        ClearPartialEntriesForAddressUnlocked(cj.bleAddress);
 
         APP_LOG_INFO("Adding single Joy-Con (address: %llu, side: %d, orientation: %d)",
                      cj.bleAddress, static_cast<int>(side), static_cast<int>(orientation));
@@ -521,7 +733,8 @@ public:
         }
 
         auto& vigem = ViGEmManager::Instance();
-        bool xboxMode = ConfigManager::Instance().GetDeviceSettings(cj.bleAddress).useXboxEmulation;
+        DeviceSettings devSettings = ConfigManager::Instance().GetDeviceSettings(cj.bleAddress);
+        bool xboxMode = devSettings.useXboxEmulation;
 
         PVIGEM_TARGET target = xboxMode ? vigem.AllocX360() : vigem.AllocDS4();
         if (!target) {
@@ -544,7 +757,7 @@ public:
         auto newPlayer = std::make_unique<SingleJoyConPlayer>(cj, target, side, orientation);
         auto& player = *newPlayer;
         player.bleAddress = cj.bleAddress;
-        player.swapABXY = ConfigManager::Instance().GetDeviceSettings(cj.bleAddress).swapABXY;
+        player.swapABXY = devSettings.swapABXY;
         player.isXboxMode = xboxMode;
         auto& mouseConfig = ConfigManager::Instance().config.mouseConfig;
 
@@ -827,11 +1040,15 @@ public:
             EmitSound(player.joycon.writeChar);
         }
 
+        player.connectionStatusToken = RegisterDisconnectHandler(
+            player.joycon.device, cj.bleAddress, player.inputCallbackGate);
+
         {
             try {
-                std::lock_guard<std::mutex> playersLock(singlePlayersMutex);
+                std::lock_guard<std::mutex> playersLock(playersListMutex);
                 singlePlayers.push_back(std::move(newPlayer));
             } catch (...) {
+                UnregisterDisconnectHandler(player.joycon.device, player.connectionStatusToken);
                 DisableInputCallback(player.joycon.inputChar,
                                      player.inputChangedToken,
                                      player.inputCallbackGate);
@@ -850,15 +1067,24 @@ public:
         // Start mouse interpolation thread (shared across all single joycons)
         StartMouseInterpolThread();
 
+        if (saveDevice) {
+            ConfigManager::Instance().UpsertSavedDevice({
+                cj.bleAddress, 0, ControllerType::SingleJoyCon, side, orientation, GyroSource::Right
+            });
+        }
+        ClearAddressReconnectState(cj.bleAddress);
+
         APP_LOG_INFO("Single Joy-Con add completed (success: %d, total players: %d)",
                      (status == GattCommunicationStatus::Success) ? 1 : 0, GetPlayerCount());
         return true;
     }
 
+public:
     // Clear pending dual JoyCon state (release BLE references)
     void ClearPendingDual() {
         std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
-        ClearPendingDualUnlocked();
+        CloseConnectedJoyCon(pendingDualRight);
+        pendingDualGyro = GyroSource::Right;
     }
 
     // Add Dual JoyCon player (needs two separate scans)
@@ -896,28 +1122,73 @@ public:
     }
 
     bool AddDualJoyConSecondStep(ConnectedJoyCon leftJoyCon, ConnectionError* error = nullptr) {
-        std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            if (error) *error = {};
+            if (shuttingDown.load(std::memory_order_acquire)) {
+                return ReportConnectionError(error, ConnectionErrorKind::Internal,
+                    ConnectionErrorStage::StorePlayer);
+            }
+            if (leftJoyCon.bleAddress == pendingDualRight.bleAddress) {
+                APP_LOG_WARNING("Dual Joy-Con second step matched the same address %llu as right Joy-Con", leftJoyCon.bleAddress);
+                CloseConnectedJoyCon(pendingDualRight);
+                ClearPendingDualUnlocked();
+                return ReportConnectionError(error, ConnectionErrorKind::DeviceUnavailable,
+                    ConnectionErrorStage::OpenDevice, "Left Joy-Con matched right Joy-Con address");
+            }
+            ok = CompleteDualJoyConUnlocked(pendingDualRight, std::move(leftJoyCon),
+                                            pendingDualGyro, true, true, error);
+            if (!ok) {
+                CloseConnectedJoyCon(pendingDualRight);
+            }
+            ClearPendingDualUnlocked();
+        }
+        if (ok) SyncReconnectListener();
+        return ok;
+    }
+
+private:
+    bool CompleteDualJoyConUnlocked(ConnectedJoyCon rightJoyCon,
+                                    ConnectedJoyCon leftJoyCon,
+                                    GyroSource gyroSource,
+                                    bool initLeftJoyCon,
+                                    bool saveDevice,
+                                    ConnectionError* error) {
         if (error) *error = {};
         if (shuttingDown.load(std::memory_order_acquire))
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::StorePlayer);
 
-        APP_LOG_INFO("Dual Joy-Con second step: left Joy-Con paired (address: %llu)", leftJoyCon.bleAddress);
+        APP_LOG_INFO("Dual Joy-Con pairing: right=%llu left=%llu",
+                     rightJoyCon.bleAddress, leftJoyCon.bleAddress);
+        if (leftJoyCon.bleAddress == rightJoyCon.bleAddress) {
+            APP_LOG_ERROR("Dual Joy-Con left and right addresses are identical (%llu)", rightJoyCon.bleAddress);
+            return ReportConnectionError(error, ConnectionErrorKind::DeviceUnavailable,
+                ConnectionErrorStage::OpenDevice, "Duplicate Joy-Con address");
+        }
         if (!leftJoyCon.inputChar) {
             APP_LOG_ERROR("Left Joy-Con has no input-report characteristic (address: %llu); cannot subscribe",
                           leftJoyCon.bleAddress);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error, ConnectionErrorKind::UnsupportedController,
                 ConnectionErrorStage::RegisterInput);
         }
-        if (!pendingDualRight.inputChar) {
-            APP_LOG_ERROR("Pending right Joy-Con has no input-report characteristic (address: %llu); cannot subscribe",
-                          pendingDualRight.bleAddress);
-            ClearPendingDualUnlocked();
+        if (!rightJoyCon.inputChar) {
+            APP_LOG_ERROR("Right Joy-Con has no input-report characteristic (address: %llu); cannot subscribe",
+                          rightJoyCon.bleAddress);
             return ReportConnectionError(error, ConnectionErrorKind::UnsupportedController,
                 ConnectionErrorStage::RegisterInput);
         }
-        if (leftJoyCon.writeChar) {
+        if (IsAddressConnected(rightJoyCon.bleAddress) || IsAddressConnected(leftJoyCon.bleAddress)) {
+            APP_LOG_WARNING("Dual Joy-Con address already active (right=%llu, left=%llu)",
+                            rightJoyCon.bleAddress, leftJoyCon.bleAddress);
+            return ReportConnectionError(error, ConnectionErrorKind::Internal,
+                ConnectionErrorStage::StorePlayer, "Controller already connected");
+        }
+        ClearPartialEntriesForAddressUnlocked(rightJoyCon.bleAddress);
+        ClearPartialEntriesForAddressUnlocked(leftJoyCon.bleAddress);
+
+        if (initLeftJoyCon && leftJoyCon.writeChar) {
             SendCustomCommands(leftJoyCon.writeChar, 0x37, true);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             SetPlayerLEDs(leftJoyCon.writeChar, 0x08);
@@ -925,7 +1196,8 @@ public:
         }
 
         auto& vigem = ViGEmManager::Instance();
-        bool xboxMode = ConfigManager::Instance().GetDeviceSettings(pendingDualRight.bleAddress).useXboxEmulation;
+        DeviceSettings devSettings = ConfigManager::Instance().GetDeviceSettings(rightJoyCon.bleAddress);
+        bool xboxMode = devSettings.useXboxEmulation;
 
         PVIGEM_TARGET target = xboxMode ? vigem.AllocX360() : vigem.AllocDS4();
         if (!target) {
@@ -947,11 +1219,11 @@ public:
 
         auto dp = std::make_unique<DualJoyConPlayer>();
         dp->leftJoyCon = leftJoyCon;
-        dp->rightJoyCon = pendingDualRight;
-        dp->gyroSource = pendingDualGyro;
+        dp->rightJoyCon = rightJoyCon;
+        dp->gyroSource = gyroSource;
         dp->ds4Controller = target;
-        dp->bleAddress = pendingDualRight.bleAddress;
-        dp->swapABXY = ConfigManager::Instance().GetDeviceSettings(dp->bleAddress).swapABXY;
+        dp->bleAddress = rightJoyCon.bleAddress;
+        dp->swapABXY = devSettings.swapABXY;
         dp->isXboxMode = xboxMode;
         dp->running.store(true);
 
@@ -960,7 +1232,7 @@ public:
         dp->vibCtx->isDual = true;
         dp->vibCtx->reportKind = VibrationReportKind::SingleMotor;
         dp->vibCtx->vibrationCharLeft = leftJoyCon.vibrationChar;
-        dp->vibCtx->vibrationCharRight = pendingDualRight.vibrationChar;
+        dp->vibCtx->vibrationCharRight = rightJoyCon.vibrationChar;
 
         try {
             dp->leftInputChangedToken = dp->leftJoyCon.inputChar.ValueChanged(
@@ -978,13 +1250,11 @@ public:
             APP_LOG_ERROR("Dual Joy-Con left input callback registration threw: %s",
                           BluetoothLog::DescribeHResultError(e).c_str());
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error, ConnectionErrorKind::NotificationSubscription,
                 ConnectionErrorStage::RegisterInput, BluetoothLog::DescribeHResultError(e));
         } catch (...) {
             APP_LOG_ERROR("Dual Joy-Con left input callback registration threw an unknown exception");
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::RegisterInput);
         }
@@ -1013,7 +1283,6 @@ public:
                           leftJoyCon.bleAddress,
                           BluetoothLog::DescribeGattStatus(leftSubscribeStatus).c_str());
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error,
                 leftSubscribeStatus == GattCommunicationStatus::AccessDenied
                     ? ConnectionErrorKind::GattAccessDenied
@@ -1039,13 +1308,11 @@ public:
             APP_LOG_ERROR("Dual Joy-Con right input callback registration threw: %s",
                           BluetoothLog::DescribeHResultError(e).c_str());
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error, ConnectionErrorKind::NotificationSubscription,
                 ConnectionErrorStage::RegisterInput, BluetoothLog::DescribeHResultError(e));
         } catch (...) {
             APP_LOG_ERROR("Dual Joy-Con right input callback registration threw an unknown exception");
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::RegisterInput);
         }
@@ -1057,24 +1324,23 @@ public:
                 GattClientCharacteristicConfigurationDescriptorValue::Notify).get();
         } catch (const winrt::hresult_error& e) {
             APP_LOG_ERROR("Dual Joy-Con right notification subscription threw (address: %llu): %s",
-                          pendingDualRight.bleAddress, BluetoothLog::DescribeHResultError(e).c_str());
+                          rightJoyCon.bleAddress, BluetoothLog::DescribeHResultError(e).c_str());
             rightSubscribeStatus = GattCommunicationStatus::Unreachable;
             rightSubscribeDetail = BluetoothLog::DescribeHResultError(e);
         } catch (...) {
             APP_LOG_ERROR("Dual Joy-Con right notification subscription threw an unknown exception (address: %llu)",
-                          pendingDualRight.bleAddress);
+                          rightJoyCon.bleAddress);
             rightSubscribeStatus = GattCommunicationStatus::Unreachable;
         }
 
         if (rightSubscribeStatus == GattCommunicationStatus::Success) {
             APP_LOG_INFO("Dual Joy-Con right input notification subscription succeeded (address: %llu)",
-                         pendingDualRight.bleAddress);
+                         rightJoyCon.bleAddress);
         } else {
             APP_LOG_ERROR("Dual Joy-Con right input notification subscription failed (address: %llu): %s",
-                          pendingDualRight.bleAddress,
+                          rightJoyCon.bleAddress,
                           BluetoothLog::DescribeGattStatus(rightSubscribeStatus).c_str());
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error,
                 rightSubscribeStatus == GattCommunicationStatus::AccessDenied
                     ? ConnectionErrorKind::GattAccessDenied
@@ -1116,7 +1382,6 @@ public:
         } catch (...) {
             APP_LOG_ERROR("Failed to start dual Joy-Con update thread");
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::StartWorker);
         }
@@ -1130,28 +1395,61 @@ public:
                 vigem.GetClient(), target, DS4VibrationCallback, dp->vibCtx.get());
         }
 
+        dp->leftConnectionStatusToken = RegisterDisconnectHandler(
+            dp->leftJoyCon.device, dp->leftJoyCon.bleAddress, dp->inputCallbackGate);
+        dp->rightConnectionStatusToken = RegisterDisconnectHandler(
+            dp->rightJoyCon.device, dp->rightJoyCon.bleAddress, dp->inputCallbackGate);
+
         try {
+            std::lock_guard<std::mutex> playersLock(playersListMutex);
             dualPlayers.push_back(std::move(dp));
         } catch (...) {
+            UnregisterDisconnectHandler(dp->leftJoyCon.device, dp->leftConnectionStatusToken);
+            UnregisterDisconnectHandler(dp->rightJoyCon.device, dp->rightConnectionStatusToken);
             CleanupUnpublishedDual(*dp);
-            ClearPendingDualUnlocked();
             APP_LOG_ERROR("Failed to store dual Joy-Con player");
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::StorePlayer);
         }
-        ClearPendingDualUnlocked();  // Release extra BLE references so disconnect works for right Joy-Con
+
+        if (saveDevice) {
+            ConfigManager::Instance().UpsertSavedDevice({
+                rightJoyCon.bleAddress, leftJoyCon.bleAddress, ControllerType::DualJoyCon,
+                JoyConSide::Right, JoyConOrientation::Upright, gyroSource
+            });
+        }
+        ClearAddressReconnectState(rightJoyCon.bleAddress);
+        ClearAddressReconnectState(leftJoyCon.bleAddress);
         APP_LOG_INFO("Dual Joy-Con add completed (total players: %d)", GetPlayerCount());
         return true;
     }
 
+public:
     // Add Pro Controller or NSO GC
     bool AddProOrGC(ConnectedJoyCon controller, ControllerType type,
-                    ConnectionError* error = nullptr) {
-        std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+                    ConnectionError* error = nullptr, bool saveDevice = true) {
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            ok = AddProOrGCUnlocked(std::move(controller), type, error, saveDevice);
+        }
+        if (ok) SyncReconnectListener();
+        return ok;
+    }
+
+private:
+    bool AddProOrGCUnlocked(ConnectedJoyCon controller, ControllerType type,
+                            ConnectionError* error, bool saveDevice) {
         if (error) *error = {};
         if (shuttingDown.load(std::memory_order_acquire))
             return ReportConnectionError(error, ConnectionErrorKind::Internal,
                 ConnectionErrorStage::StorePlayer);
+        if (IsAddressConnected(controller.bleAddress)) {
+            APP_LOG_WARNING("Pro/NSO-GC address %llu is already active", controller.bleAddress);
+            return ReportConnectionError(error, ConnectionErrorKind::Internal,
+                ConnectionErrorStage::StorePlayer, "Controller already connected");
+        }
+        ClearPartialEntriesForAddressUnlocked(controller.bleAddress);
 
         APP_LOG_INFO("Adding Pro/NSO-GC controller (address: %llu, type: %d)",
                      controller.bleAddress, static_cast<int>(type));
@@ -1168,7 +1466,8 @@ public:
         }
 
         auto& vigem = ViGEmManager::Instance();
-        bool xboxMode = ConfigManager::Instance().GetDeviceSettings(controller.bleAddress).useXboxEmulation;
+        DeviceSettings devSettings = ConfigManager::Instance().GetDeviceSettings(controller.bleAddress);
+        bool xboxMode = devSettings.useXboxEmulation;
 
         PVIGEM_TARGET target = xboxMode ? vigem.AllocX360() : vigem.AllocDS4();
         if (!target) {
@@ -1194,8 +1493,7 @@ public:
         }
 
         // Create shared flags so BLE callback lambda can access them safely
-        auto swapFlag = std::make_shared<std::atomic<bool>>(
-            ConfigManager::Instance().GetDeviceSettings(controller.bleAddress).swapABXY);
+        auto swapFlag = std::make_shared<std::atomic<bool>>(devSettings.swapABXY);
         auto xboxModeFlag = std::make_shared<std::atomic<bool>>(xboxMode);
         auto inputCallbackGate = std::make_shared<InputCallbackGate>();
         winrt::event_token inputChangedToken{};
@@ -1320,9 +1618,13 @@ public:
             EmitSound(controller.writeChar);
         }
 
+        winrt::event_token connToken = RegisterDisconnectHandler(
+            controller.device, controller.bleAddress, inputCallbackGate);
         try {
-            proPlayers.push_back({ controller, target, type, nullptr, swapFlag, xboxModeFlag, controller.bleAddress });
+            std::lock_guard<std::mutex> playersLock(playersListMutex);
+            proPlayers.push_back({ controller, target, type, nullptr, swapFlag, xboxModeFlag, controller.bleAddress, inputChangedToken, inputCallbackGate, connToken });
         } catch (...) {
+            UnregisterDisconnectHandler(controller.device, connToken);
             DisableInputCallback(controller.inputChar, inputChangedToken, inputCallbackGate);
             vigem.RemoveTarget(target);
             APP_LOG_ERROR("Failed to store Pro/NSO-GC controller player");
@@ -1331,79 +1633,92 @@ public:
         }
 
         // Register vibration callback for pro/GC controller
-        auto& pp = proPlayers.back();
-        pp.inputChangedToken = inputChangedToken;
-        pp.inputCallbackGate = inputCallbackGate;
-        pp.vibCtx = std::make_unique<VibrationContext>();
-        pp.vibCtx->vibrationChar = controller.vibrationChar;
-        pp.vibCtx->reportKind = (type == ControllerType::ProController)
-            ? VibrationReportKind::DualMotor
-            : VibrationReportKind::GameCube;
-        StartVibrationWorker(*pp.vibCtx);
+        VibrationContext* vibCtxPtr = nullptr;
+        {
+            std::lock_guard<std::mutex> playersLock(playersListMutex);
+            auto& pp = proPlayers.back();
+            pp.vibCtx = std::make_unique<VibrationContext>();
+            pp.vibCtx->vibrationChar = controller.vibrationChar;
+            pp.vibCtx->reportKind = (type == ControllerType::ProController)
+                ? VibrationReportKind::DualMotor
+                : VibrationReportKind::GameCube;
+            vibCtxPtr = pp.vibCtx.get();
+        }
+        StartVibrationWorker(*vibCtxPtr);
         if (xboxMode) {
             vigem_target_x360_register_notification(
-                vigem.GetClient(), target, X360VibrationCallback, pp.vibCtx.get());
+                vigem.GetClient(), target, X360VibrationCallback, vibCtxPtr);
         } else {
             vigem_target_ds4_register_notification(
-                vigem.GetClient(), target, DS4VibrationCallback, pp.vibCtx.get());
+                vigem.GetClient(), target, DS4VibrationCallback, vibCtxPtr);
         }
+
+        if (saveDevice) {
+            ConfigManager::Instance().UpsertSavedDevice({
+                controller.bleAddress, 0, type, JoyConSide::Left, JoyConOrientation::Upright, GyroSource::Right
+            });
+        }
+        ClearAddressReconnectState(controller.bleAddress);
 
         APP_LOG_INFO("Pro/NSO-GC add completed (total players: %d)", GetPlayerCount());
         return true;
     }
 
+public:
     // Remove player by index across all types
     void RemovePlayerByGlobalIndex(int globalIdx) {
-        std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
-        APP_LOG_INFO("Removing player at global index %d", globalIdx);
-        int idx = globalIdx;
-        std::unique_lock<std::mutex> singlePlayersLock(singlePlayersMutex);
-        if (idx < (int)singlePlayers.size()) {
-            DisableInputCallback(singlePlayers[idx]->joycon.inputChar,
-                                 singlePlayers[idx]->inputChangedToken,
-                                 singlePlayers[idx]->inputCallbackGate);
-            if (singlePlayers[idx]->isXboxMode)
-                vigem_target_x360_unregister_notification(singlePlayers[idx]->ds4Controller);
-            else
-                vigem_target_ds4_unregister_notification(singlePlayers[idx]->ds4Controller);
-            StopVibrationWorker(*singlePlayers[idx]->vibCtx);
-            ViGEmManager::Instance().RemoveTarget(singlePlayers[idx]->ds4Controller);
-            singlePlayers.erase(singlePlayers.begin() + idx);
-            return;
+        std::vector<uint64_t> removedAddresses;
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            APP_LOG_INFO("Removing player at global index %d", globalIdx);
+            int idx = globalIdx;
+            std::unique_ptr<SingleJoyConPlayer> removedSingle;
+            std::unique_ptr<DualJoyConPlayer> removedDual;
+            std::optional<ProControllerPlayer> removedPro;
+
+            {
+                std::lock_guard<std::mutex> playersLock(playersListMutex);
+                if (idx >= 0 && idx < (int)singlePlayers.size()) {
+                    removedSingle = std::move(singlePlayers[idx]);
+                    singlePlayers.erase(singlePlayers.begin() + idx);
+                } else {
+                    idx -= (int)singlePlayers.size();
+                    if (idx >= 0 && idx < (int)dualPlayers.size()) {
+                        removedDual = std::move(dualPlayers[idx]);
+                        dualPlayers.erase(dualPlayers.begin() + idx);
+                    } else {
+                        idx -= (int)dualPlayers.size();
+                        if (idx >= 0 && idx < (int)proPlayers.size()) {
+                            removedPro = std::move(proPlayers[idx]);
+                            proPlayers.erase(proPlayers.begin() + idx);
+                        }
+                    }
+                }
+            }
+
+            if (removedSingle) {
+                if (removedSingle->bleAddress != 0) removedAddresses.push_back(removedSingle->bleAddress);
+                TeardownSinglePlayer(*removedSingle);
+            } else if (removedDual) {
+                if (removedDual->rightJoyCon.bleAddress != 0) removedAddresses.push_back(removedDual->rightJoyCon.bleAddress);
+                if (removedDual->leftJoyCon.bleAddress != 0) removedAddresses.push_back(removedDual->leftJoyCon.bleAddress);
+                TeardownDualPlayer(*removedDual, true, true);
+            } else if (removedPro) {
+                if (removedPro->bleAddress != 0) removedAddresses.push_back(removedPro->bleAddress);
+                TeardownProPlayer(*removedPro);
+            }
+
+            if (!removedAddresses.empty()) {
+                std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                for (uint64_t addr : removedAddresses) {
+                    reconnectCooldownUntil[addr] = until;
+                    lastReconnectErrors.erase(addr);
+                }
+            }
         }
-        idx -= (int)singlePlayers.size();
-        singlePlayersLock.unlock();
-        if (idx < (int)dualPlayers.size()) {
-            dualPlayers[idx]->running.store(false);
-            dualPlayers[idx]->bufferCV.notify_one();
-            if (dualPlayers[idx]->updateThread.joinable()) dualPlayers[idx]->updateThread.join();
-            DisableInputCallback(dualPlayers[idx]->leftJoyCon.inputChar,
-                                 dualPlayers[idx]->leftInputChangedToken,
-                                 dualPlayers[idx]->inputCallbackGate);
-            UnregisterInputCallback(dualPlayers[idx]->rightJoyCon.inputChar,
-                                    dualPlayers[idx]->rightInputChangedToken);
-            if (dualPlayers[idx]->isXboxMode)
-                vigem_target_x360_unregister_notification(dualPlayers[idx]->ds4Controller);
-            else
-                vigem_target_ds4_unregister_notification(dualPlayers[idx]->ds4Controller);
-            StopVibrationWorker(*dualPlayers[idx]->vibCtx);
-            ViGEmManager::Instance().RemoveTarget(dualPlayers[idx]->ds4Controller);
-            dualPlayers.erase(dualPlayers.begin() + idx);
-            return;
-        }
-        idx -= (int)dualPlayers.size();
-        if (idx < (int)proPlayers.size()) {
-            DisableInputCallback(proPlayers[idx].controller.inputChar,
-                                 proPlayers[idx].inputChangedToken,
-                                 proPlayers[idx].inputCallbackGate);
-            if (proPlayers[idx].isXboxModeFlag->load(std::memory_order_relaxed))
-                vigem_target_x360_unregister_notification(proPlayers[idx].ds4Controller);
-            else
-                vigem_target_ds4_unregister_notification(proPlayers[idx].ds4Controller);
-            StopVibrationWorker(*proPlayers[idx].vibCtx);
-            ViGEmManager::Instance().RemoveTarget(proPlayers[idx].ds4Controller);
-            proPlayers.erase(proPlayers.begin() + idx);
-            return;
+        if (!removedAddresses.empty()) {
+            SyncReconnectListener();
         }
     }
 
@@ -1416,46 +1731,38 @@ public:
         mouseInterpolRunning.store(false);
         if (mouseInterpolThread.joinable()) mouseInterpolThread.join();
 
-        for (auto& dp : dualPlayers) {
-            dp->running.store(false);
-            dp->bufferCV.notify_one();
-            if (dp->updateThread.joinable()) dp->updateThread.join();
-            DisableInputCallback(dp->leftJoyCon.inputChar,
-                                 dp->leftInputChangedToken,
-                                 dp->inputCallbackGate);
-            UnregisterInputCallback(dp->rightJoyCon.inputChar, dp->rightInputChangedToken);
-            if (dp->isXboxMode)
-                vigem_target_x360_unregister_notification(dp->ds4Controller);
-            else
-                vigem_target_ds4_unregister_notification(dp->ds4Controller);
-            StopVibrationWorker(*dp->vibCtx);
-            ViGEmManager::Instance().RemoveTarget(dp->ds4Controller);
+        std::vector<std::unique_ptr<DualJoyConPlayer>> localDual;
+        std::vector<std::unique_ptr<SingleJoyConPlayer>> localSingle;
+        std::vector<ProControllerPlayer> localPro;
+        {
+            std::lock_guard<std::mutex> playersLock(playersListMutex);
+            localDual.swap(dualPlayers);
+            localSingle.swap(singlePlayers);
+            localPro.swap(proPlayers);
         }
-        dualPlayers.clear();
-        for (auto& sp : singlePlayers) {
-            DisableInputCallback(sp->joycon.inputChar,
-                                 sp->inputChangedToken,
-                                 sp->inputCallbackGate);
-            if (sp->isXboxMode)
-                vigem_target_x360_unregister_notification(sp->ds4Controller);
-            else
-                vigem_target_ds4_unregister_notification(sp->ds4Controller);
-            StopVibrationWorker(*sp->vibCtx);
-            ViGEmManager::Instance().RemoveTarget(sp->ds4Controller);
+
+        std::unordered_map<uint64_t, PartialDualConnection> localPartial;
+        {
+            std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+            localPartial.swap(partialDualConnections);
+            manualReconnectTargetAddr = 0;
         }
-        singlePlayers.clear();
-        for (auto& pp : proPlayers) {
-            DisableInputCallback(pp.controller.inputChar,
-                                 pp.inputChangedToken,
-                                 pp.inputCallbackGate);
-            if (pp.isXboxModeFlag->load(std::memory_order_relaxed))
-                vigem_target_x360_unregister_notification(pp.ds4Controller);
-            else
-                vigem_target_ds4_unregister_notification(pp.ds4Controller);
-            StopVibrationWorker(*pp.vibCtx);
-            ViGEmManager::Instance().RemoveTarget(pp.ds4Controller);
+
+        CloseConnectedJoyCon(pendingDualRight);
+        pendingDualGyro = GyroSource::Right;
+
+        for (auto& [addr, partial] : localPartial) {
+            TeardownPartialDual(partial);
         }
-        proPlayers.clear();
+        for (auto& dp : localDual) {
+            TeardownDualPlayer(*dp, true, true);
+        }
+        for (auto& sp : localSingle) {
+            TeardownSinglePlayer(*sp);
+        }
+        for (auto& pp : localPro) {
+            TeardownProPlayer(pp);
+        }
     }
 
     ~PlayerManager() { Shutdown(); }
@@ -1469,9 +1776,19 @@ private:
     // Mouse interpolation thread
     std::thread mouseInterpolThread;
     std::atomic<bool> mouseInterpolRunning{ false };
-    std::mutex singlePlayersMutex;
-    std::mutex playerOperationsMutex;
+    mutable std::mutex playersListMutex;
+    mutable std::mutex playerOperationsMutex;
     std::atomic<bool> shuttingDown{ false };
+
+    mutable std::mutex reconnectStateMutex;
+    std::unordered_map<uint64_t, PartialDualConnection> partialDualConnections;
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> reconnectCooldownUntil;
+    std::unordered_map<uint64_t, ConnectionError> lastReconnectErrors;
+    uint64_t manualReconnectTargetAddr = 0;
+    std::chrono::steady_clock::time_point manualReconnectDeadline{};
+
+    std::mutex disconnectQueueMutex;
+    std::vector<uint64_t> pendingDisconnects;
 
     static void UnregisterInputCallback(const GattCharacteristic& inputChar,
                                         winrt::event_token token) {
@@ -1496,9 +1813,515 @@ private:
         UnregisterInputCallback(inputChar, token);
     }
 
+    int GetPlayerCountUnlocked() const {
+        return static_cast<int>(singlePlayers.size() + dualPlayers.size() + proPlayers.size());
+    }
+
     void ClearPendingDualUnlocked() {
         pendingDualRight = ConnectedJoyCon{};
         pendingDualGyro = GyroSource::Right;
+    }
+
+    winrt::event_token RegisterDisconnectHandler(BluetoothLEDevice const& device,
+                                                 uint64_t bleAddress,
+                                                 const std::shared_ptr<InputCallbackGate>& gate) {
+        if (!device || bleAddress == 0) return {};
+        try {
+            return device.ConnectionStatusChanged(
+                [this, bleAddress, gate](BluetoothLEDevice const& sender, IInspectable const&) {
+                    try {
+                        if (sender.ConnectionStatus() != BluetoothConnectionStatus::Disconnected)
+                            return;
+                    } catch (...) {
+                        return;
+                    }
+                    if (gate) {
+                        std::lock_guard<std::mutex> gateLock(gate->mutex);
+                        if (!gate->active) return;
+                    }
+                    if (shuttingDown.load(std::memory_order_acquire)) return;
+                    APP_LOG_INFO("BLE device %llu reported Disconnected; queuing cleanup", bleAddress);
+                    {
+                        std::lock_guard<std::mutex> qLock(disconnectQueueMutex);
+                        pendingDisconnects.push_back(bleAddress);
+                    }
+                });
+        } catch (const winrt::hresult_error& e) {
+            APP_LOG_WARNING("Failed to register ConnectionStatusChanged for %llu: %s",
+                            bleAddress, BluetoothLog::DescribeHResultError(e).c_str());
+            return {};
+        } catch (...) {
+            return {};
+        }
+    }
+
+    static void UnregisterDisconnectHandler(BluetoothLEDevice const& device,
+                                            winrt::event_token& token) {
+        if (device && token.value != 0) {
+            try {
+                device.ConnectionStatusChanged(token);
+            } catch (...) {}
+        }
+        token = {};
+    }
+
+    static void TeardownSinglePlayer(SingleJoyConPlayer& sp) {
+        UnregisterDisconnectHandler(sp.joycon.device, sp.connectionStatusToken);
+        DisableInputCallback(sp.joycon.inputChar, sp.inputChangedToken, sp.inputCallbackGate);
+        if (sp.isXboxMode)
+            vigem_target_x360_unregister_notification(sp.ds4Controller);
+        else
+            vigem_target_ds4_unregister_notification(sp.ds4Controller);
+        if (sp.vibCtx) StopVibrationWorker(*sp.vibCtx);
+        ViGEmManager::Instance().RemoveTarget(sp.ds4Controller);
+        CloseConnectedJoyCon(sp.joycon);
+    }
+
+    static void TeardownDualPlayer(DualJoyConPlayer& dp, bool closeLeft, bool closeRight) {
+        dp.running.store(false, std::memory_order_release);
+        dp.bufferCV.notify_one();
+        if (dp.updateThread.joinable()) dp.updateThread.join();
+        UnregisterDisconnectHandler(dp.leftJoyCon.device, dp.leftConnectionStatusToken);
+        UnregisterDisconnectHandler(dp.rightJoyCon.device, dp.rightConnectionStatusToken);
+        DisableInputCallback(dp.leftJoyCon.inputChar, dp.leftInputChangedToken, dp.inputCallbackGate);
+        UnregisterInputCallback(dp.rightJoyCon.inputChar, dp.rightInputChangedToken);
+        if (dp.isXboxMode)
+            vigem_target_x360_unregister_notification(dp.ds4Controller);
+        else
+            vigem_target_ds4_unregister_notification(dp.ds4Controller);
+        if (dp.vibCtx) StopVibrationWorker(*dp.vibCtx);
+        ViGEmManager::Instance().RemoveTarget(dp.ds4Controller);
+        if (closeLeft) CloseConnectedJoyCon(dp.leftJoyCon);
+        if (closeRight) CloseConnectedJoyCon(dp.rightJoyCon);
+    }
+
+    static void TeardownProPlayer(ProControllerPlayer& pp) {
+        UnregisterDisconnectHandler(pp.controller.device, pp.connectionStatusToken);
+        DisableInputCallback(pp.controller.inputChar, pp.inputChangedToken, pp.inputCallbackGate);
+        if (pp.isXboxModeFlag && pp.isXboxModeFlag->load(std::memory_order_relaxed))
+            vigem_target_x360_unregister_notification(pp.ds4Controller);
+        else
+            vigem_target_ds4_unregister_notification(pp.ds4Controller);
+        if (pp.vibCtx) StopVibrationWorker(*pp.vibCtx);
+        ViGEmManager::Instance().RemoveTarget(pp.ds4Controller);
+        CloseConnectedJoyCon(pp.controller);
+    }
+
+    static void TeardownPartialDual(PartialDualConnection& partial) {
+        if (partial.callbackGate) {
+            std::lock_guard<std::mutex> gateLock(partial.callbackGate->mutex);
+            partial.callbackGate->active = false;
+        }
+        if (partial.hasRight) {
+            UnregisterDisconnectHandler(partial.rightJoyCon.device, partial.connectionStatusToken);
+            CloseConnectedJoyCon(partial.rightJoyCon);
+        }
+        if (partial.hasLeft) {
+            UnregisterDisconnectHandler(partial.leftJoyCon.device, partial.connectionStatusToken);
+            CloseConnectedJoyCon(partial.leftJoyCon);
+        }
+        partial.hasRight = false;
+        partial.hasLeft = false;
+    }
+
+    bool IsAddressConnectedUnlocked(uint64_t addr) const {
+        if (addr == 0) return false;
+        for (const auto& sp : singlePlayers) {
+            if (sp->bleAddress == addr) return true;
+        }
+        for (const auto& dp : dualPlayers) {
+            if (dp->rightJoyCon.bleAddress == addr || dp->leftJoyCon.bleAddress == addr) return true;
+        }
+        for (const auto& pp : proPlayers) {
+            if (pp.bleAddress == addr) return true;
+        }
+        return false;
+    }
+
+    bool IsAddressConnected(uint64_t addr) const {
+        std::lock_guard<std::mutex> lock(playersListMutex);
+        return IsAddressConnectedUnlocked(addr);
+    }
+
+    bool IsSavedDeviceConnectedUnlocked(const SavedDevice& dev) const {
+        if (dev.controllerType == ControllerType::DualJoyCon) {
+            return IsAddressConnectedUnlocked(dev.bleAddress) ||
+                   (dev.secondaryBleAddress != 0 && IsAddressConnectedUnlocked(dev.secondaryBleAddress));
+        }
+        return IsAddressConnectedUnlocked(dev.bleAddress);
+    }
+
+    bool HasOfflineSavedDevices() const {
+        auto savedDevices = ConfigManager::Instance().GetSavedDevicesCopy();
+        if (savedDevices.empty()) return false;
+        for (const auto& dev : savedDevices) {
+            if (!IsSavedDeviceConnected(dev)) return true;
+            if (dev.controllerType == ControllerType::DualJoyCon) {
+                std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                if (partialDualConnections.count(dev.bleAddress) > 0) return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasActiveManualReconnect() const {
+        std::lock_guard<std::mutex> lock(reconnectStateMutex);
+        return manualReconnectTargetAddr != 0 &&
+               std::chrono::steady_clock::now() < manualReconnectDeadline;
+    }
+
+    void ClearAddressReconnectState(uint64_t addr) {
+        if (addr == 0) return;
+        std::lock_guard<std::mutex> lock(reconnectStateMutex);
+        reconnectCooldownUntil.erase(addr);
+        lastReconnectErrors.erase(addr);
+    }
+
+    void ClearPartialEntriesForAddressUnlocked(uint64_t addr) {
+        if (addr == 0) return;
+        std::vector<PartialDualConnection> toTeardown;
+        {
+            std::lock_guard<std::mutex> lock(reconnectStateMutex);
+            for (auto it = partialDualConnections.begin(); it != partialDualConnections.end(); ) {
+                auto& p = it->second;
+                if (p.primaryBleAddress == addr ||
+                    (p.hasRight && p.rightJoyCon.bleAddress == addr) ||
+                    (p.hasLeft && p.leftJoyCon.bleAddress == addr)) {
+                    toTeardown.push_back(std::move(p));
+                    it = partialDualConnections.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& p : toTeardown) {
+            TeardownPartialDual(p);
+        }
+    }
+
+    void RemovePartialDualUnlocked(uint64_t primaryBleAddr, std::chrono::seconds cooldown) {
+        PartialDualConnection removed;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(reconnectStateMutex);
+            auto it = partialDualConnections.find(primaryBleAddr);
+            if (it != partialDualConnections.end()) {
+                removed = std::move(it->second);
+                partialDualConnections.erase(it);
+                found = true;
+            }
+            if (found && cooldown.count() > 0) {
+                auto until = std::chrono::steady_clock::now() + cooldown;
+                if (removed.hasRight && removed.rightJoyCon.bleAddress != 0)
+                    reconnectCooldownUntil[removed.rightJoyCon.bleAddress] = until;
+                if (removed.hasLeft && removed.leftJoyCon.bleAddress != 0)
+                    reconnectCooldownUntil[removed.leftJoyCon.bleAddress] = until;
+            }
+        }
+        if (found) {
+            TeardownPartialDual(removed);
+        }
+    }
+
+    bool ShouldAutoReconnectAddress(uint64_t addr) const {
+        if (addr == 0 || shuttingDown.load(std::memory_order_acquire)) return false;
+        auto savedOpt = ConfigManager::Instance().FindSavedDeviceByAddress(addr);
+        if (!savedOpt) return false;
+
+        bool autoEnabled = false;
+        {
+            std::lock_guard<std::mutex> cfgLock(ConfigManager::Instance().configMutex);
+            autoEnabled = ConfigManager::Instance().config.autoReconnect;
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+            bool manualActive = (manualReconnectTargetAddr == savedOpt->bleAddress &&
+                                 now < manualReconnectDeadline);
+            if (!autoEnabled && !manualActive) return false;
+
+            auto cdIt = reconnectCooldownUntil.find(addr);
+            if (cdIt != reconnectCooldownUntil.end() && now < cdIt->second) {
+                return false;
+            }
+
+            if (savedOpt->controllerType == ControllerType::DualJoyCon) {
+                auto partIt = partialDualConnections.find(savedOpt->bleAddress);
+                if (partIt != partialDualConnections.end()) {
+                    if (addr == savedOpt->bleAddress && partIt->second.hasRight) return false;
+                    if (addr == savedOpt->secondaryBleAddress && partIt->second.hasLeft) return false;
+                }
+            }
+        }
+
+        if (IsAddressConnected(addr)) return false;
+        return true;
+    }
+
+    void HandleReconnectFailure(uint64_t bleAddr, ConnectionError err) {
+        APP_LOG_WARNING("Background reconnect failed for %llu: stage=%d kind=%d detail=%s",
+                        bleAddr, static_cast<int>(err.stage), static_cast<int>(err.kind),
+                        err.detail.c_str());
+        std::lock_guard<std::mutex> lock(reconnectStateMutex);
+        reconnectCooldownUntil[bleAddr] =
+            std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        lastReconnectErrors[bleAddr] = std::move(err);
+    }
+
+    void HandleReconnectedController(ConnectedJoyCon cj) {
+        if (shuttingDown.load(std::memory_order_acquire) || cj.bleAddress == 0) {
+            CloseConnectedJoyCon(cj);
+            return;
+        }
+        auto savedOpt = ConfigManager::Instance().FindSavedDeviceByAddress(cj.bleAddress);
+        if (!savedOpt) {
+            CloseConnectedJoyCon(cj);
+            return;
+        }
+        const SavedDevice saved = *savedOpt;
+
+        bool completedSavedDevice = false;
+        {
+            std::lock_guard<std::mutex> operationLock(playerOperationsMutex);
+            if (shuttingDown.load(std::memory_order_acquire) || IsAddressConnected(cj.bleAddress)) {
+                CloseConnectedJoyCon(cj);
+                return;
+            }
+
+            ConnectionError err;
+            if (saved.controllerType == ControllerType::SingleJoyCon) {
+                if (AddSingleJoyConUnlocked(cj, saved.side, saved.orientation, &err, false)) {
+                    completedSavedDevice = true;
+                } else {
+                    CloseConnectedJoyCon(cj);
+                    HandleReconnectFailure(cj.bleAddress, std::move(err));
+                    return;
+                }
+            } else if (saved.controllerType == ControllerType::ProController ||
+                       saved.controllerType == ControllerType::NSOGCController) {
+                if (AddProOrGCUnlocked(cj, saved.controllerType, &err, false)) {
+                    completedSavedDevice = true;
+                } else {
+                    CloseConnectedJoyCon(cj);
+                    HandleReconnectFailure(cj.bleAddress, std::move(err));
+                    return;
+                }
+            } else if (saved.controllerType == ControllerType::DualJoyCon) {
+                bool isRight = (cj.bleAddress == saved.bleAddress);
+                bool isLeft = (cj.bleAddress == saved.secondaryBleAddress);
+                if (!isRight && !isLeft) {
+                    CloseConnectedJoyCon(cj);
+                    return;
+                }
+
+                if (cj.writeChar) {
+                    SendCustomCommands(cj.writeChar, 0x37, true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    SetPlayerLEDs(cj.writeChar, isRight ? 0x01 : 0x08);
+                    EmitSound(cj.writeChar);
+                }
+
+                PartialDualConnection existing;
+                bool hasExisting = false;
+                bool duplicateSide = false;
+                {
+                    std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                    auto it = partialDualConnections.find(saved.bleAddress);
+                    if (it != partialDualConnections.end()) {
+                        if ((isRight && it->second.hasRight) || (isLeft && it->second.hasLeft)) {
+                            duplicateSide = true;
+                        } else {
+                            existing = std::move(it->second);
+                            partialDualConnections.erase(it);
+                            hasExisting = true;
+                        }
+                    }
+                }
+
+                if (duplicateSide) {
+                    CloseConnectedJoyCon(cj);
+                    return;
+                }
+
+                if (!hasExisting) {
+                    PartialDualConnection partial;
+                    partial.primaryBleAddress = saved.bleAddress;
+                    partial.gyroSource = saved.gyroSource;
+                    if (isRight) {
+                        partial.rightJoyCon = std::move(cj);
+                        partial.hasRight = true;
+                        partial.connectionStatusToken = RegisterDisconnectHandler(
+                            partial.rightJoyCon.device, partial.rightJoyCon.bleAddress, partial.callbackGate);
+                    } else {
+                        partial.leftJoyCon = std::move(cj);
+                        partial.hasLeft = true;
+                        partial.connectionStatusToken = RegisterDisconnectHandler(
+                            partial.leftJoyCon.device, partial.leftJoyCon.bleAddress, partial.callbackGate);
+                    }
+                    uint64_t stagedAddr = isRight ? partial.rightJoyCon.bleAddress : partial.leftJoyCon.bleAddress;
+                    {
+                        std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                        partialDualConnections[saved.bleAddress] = std::move(partial);
+                        reconnectCooldownUntil.erase(stagedAddr);
+                        lastReconnectErrors.erase(stagedAddr);
+                    }
+                    APP_LOG_INFO("Staged %s Joy-Con (%llu) for Dual Joy-Con pair %llu",
+                                 isRight ? "right" : "left", stagedAddr, saved.bleAddress);
+                } else {
+                    if (existing.callbackGate) {
+                        std::lock_guard<std::mutex> gateLock(existing.callbackGate->mutex);
+                        existing.callbackGate->active = false;
+                    }
+                    if (existing.hasRight) {
+                        UnregisterDisconnectHandler(existing.rightJoyCon.device, existing.connectionStatusToken);
+                    }
+                    if (existing.hasLeft) {
+                        UnregisterDisconnectHandler(existing.leftJoyCon.device, existing.connectionStatusToken);
+                    }
+
+                    ConnectedJoyCon rightCJ = isRight ? std::move(cj) : std::move(existing.rightJoyCon);
+                    ConnectedJoyCon leftCJ = isLeft ? std::move(cj) : std::move(existing.leftJoyCon);
+                    if (CompleteDualJoyConUnlocked(rightCJ, leftCJ, saved.gyroSource, false, false, &err)) {
+                        completedSavedDevice = true;
+                    } else {
+                        CloseConnectedJoyCon(rightCJ);
+                        CloseConnectedJoyCon(leftCJ);
+                        HandleReconnectFailure(saved.bleAddress, std::move(err));
+                        return;
+                    }
+                }
+            }
+
+            if (completedSavedDevice) {
+                std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                if (manualReconnectTargetAddr == saved.bleAddress) {
+                    manualReconnectTargetAddr = 0;
+                }
+            }
+        }
+        SyncReconnectListener();
+    }
+
+    void HandleDisconnectedAddressUnlocked(uint64_t addr) {
+        if (addr == 0) return;
+
+        // 1. Check partial dual connections
+        PartialDualConnection partialToClose;
+        bool matchedPartial = false;
+        {
+            std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+            for (auto it = partialDualConnections.begin(); it != partialDualConnections.end(); ++it) {
+                auto& p = it->second;
+                if ((p.hasRight && p.rightJoyCon.bleAddress == addr) ||
+                    (p.hasLeft && p.leftJoyCon.bleAddress == addr)) {
+                    partialToClose = std::move(p);
+                    partialDualConnections.erase(it);
+                    matchedPartial = true;
+                    break;
+                }
+            }
+        }
+        if (matchedPartial) {
+            TeardownPartialDual(partialToClose);
+            std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+            reconnectCooldownUntil[addr] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            return;
+        }
+
+        // 2. Check active players
+        std::unique_ptr<SingleJoyConPlayer> droppedSingle;
+        std::unique_ptr<DualJoyConPlayer> droppedDual;
+        std::optional<ProControllerPlayer> droppedPro;
+        {
+            std::lock_guard<std::mutex> playersLock(playersListMutex);
+            for (auto it = singlePlayers.begin(); it != singlePlayers.end(); ++it) {
+                if ((*it)->bleAddress == addr) {
+                    droppedSingle = std::move(*it);
+                    singlePlayers.erase(it);
+                    break;
+                }
+            }
+            if (!droppedSingle) {
+                for (auto it = dualPlayers.begin(); it != dualPlayers.end(); ++it) {
+                    if ((*it)->rightJoyCon.bleAddress == addr || (*it)->leftJoyCon.bleAddress == addr) {
+                        droppedDual = std::move(*it);
+                        dualPlayers.erase(it);
+                        break;
+                    }
+                }
+            }
+            if (!droppedSingle && !droppedDual) {
+                for (auto it = proPlayers.begin(); it != proPlayers.end(); ++it) {
+                    if (it->bleAddress == addr) {
+                        droppedPro = std::move(*it);
+                        proPlayers.erase(it);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (droppedSingle) {
+            TeardownSinglePlayer(*droppedSingle);
+            std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+            reconnectCooldownUntil[addr] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            return;
+        }
+
+        if (droppedPro) {
+            TeardownProPlayer(*droppedPro);
+            std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+            reconnectCooldownUntil[addr] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            return;
+        }
+
+        if (droppedDual) {
+            bool leftDropped = (droppedDual->leftJoyCon.bleAddress == addr);
+            ConnectedJoyCon survivor = leftDropped ? droppedDual->rightJoyCon : droppedDual->leftJoyCon;
+            ConnectedJoyCon dropped = leftDropped ? droppedDual->leftJoyCon : droppedDual->rightJoyCon;
+            uint64_t primaryAddr = droppedDual->bleAddress;
+            GyroSource gyro = droppedDual->gyroSource;
+
+            TeardownDualPlayer(*droppedDual, false, false);
+            CloseConnectedJoyCon(dropped);
+
+            bool survivorConnected = false;
+            if (survivor.device) {
+                try {
+                    survivorConnected = (survivor.device.ConnectionStatus() == BluetoothConnectionStatus::Connected);
+                } catch (...) {
+                    survivorConnected = false;
+                }
+            }
+
+            auto savedOpt = ConfigManager::Instance().FindSavedDeviceByAddress(primaryAddr);
+            if (survivorConnected && savedOpt && savedOpt->controllerType == ControllerType::DualJoyCon) {
+                PartialDualConnection partial;
+                partial.primaryBleAddress = savedOpt->bleAddress;
+                partial.gyroSource = gyro;
+                if (leftDropped) {
+                    partial.rightJoyCon = std::move(survivor);
+                    partial.hasRight = true;
+                    partial.connectionStatusToken = RegisterDisconnectHandler(
+                        partial.rightJoyCon.device, partial.rightJoyCon.bleAddress, partial.callbackGate);
+                } else {
+                    partial.leftJoyCon = std::move(survivor);
+                    partial.hasLeft = true;
+                    partial.connectionStatusToken = RegisterDisconnectHandler(
+                        partial.leftJoyCon.device, partial.leftJoyCon.bleAddress, partial.callbackGate);
+                }
+                std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                partialDualConnections[savedOpt->bleAddress] = std::move(partial);
+                reconnectCooldownUntil[addr] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                APP_LOG_INFO("Dual Joy-Con half %llu disconnected; kept surviving half staged under %llu",
+                             addr, savedOpt->bleAddress);
+            } else {
+                CloseConnectedJoyCon(survivor);
+                std::lock_guard<std::mutex> recLock(reconnectStateMutex);
+                reconnectCooldownUntil[addr] = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            }
+        }
     }
 
     static void CleanupUnpublishedDual(DualJoyConPlayer& player) {
@@ -1541,7 +2364,7 @@ private:
                 if (rateHz > 500) rateHz = 500;
                 float tickMs = 1000.0f / rateHz;
 
-                std::lock_guard<std::mutex> playersLock(singlePlayersMutex);
+                std::lock_guard<std::mutex> playersLock(playersListMutex);
 
                 // Ensure states vector matches player count
                 if (states.size() < singlePlayers.size()) {

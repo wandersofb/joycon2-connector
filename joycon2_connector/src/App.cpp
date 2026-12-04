@@ -152,6 +152,8 @@ static void ShowTrayMenu(HWND hwnd) {
     auto& pm = PlayerManager::Instance();
     int globalIdx = 0;
     bool hasAnyPlayer = false;
+    {
+    auto playersLock = pm.LockPlayersList();
 
     // Single Joy-Con players
     for (int i = 0; i < (int)pm.GetSinglePlayers().size(); ++i) {
@@ -195,6 +197,7 @@ static void ShowTrayMenu(HWND hwnd) {
         globalIdx++;
     }
 
+    }
     if (!hasAnyPlayer) {
         std::wstring noDevText = Utf8ToWide(T("tray_no_device"));
         AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, noDevText.c_str());
@@ -829,6 +832,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
     APP_LOG_INFO("UI language selected: %s", I18nManager::Instance().GetCurrentLocale().c_str());
 
+    PlayerManager::Instance().InitializeAutoReconnect();
+
     bool showWindowsVersionWarning = false;
     bool isWindows11OrGreater = false;
     if (TryIsWindows11OrGreater(isWindows11OrGreater) &&
@@ -858,6 +863,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             if (msg.message == WM_QUIT) running = false;
         }
         if (!running) break;
+
+        PlayerManager::Instance().ProcessPendingDisconnects();
+        PlayerManager::Instance().TickReconnectListener();
 
         // When window is hidden (minimized to tray), skip rendering to save CPU
         if (!IsWindowVisible(g_hwnd)) {
@@ -946,6 +954,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     APP_LOG_INFO("Normal shutdown initiated");
     RemoveTrayIcon();
     DeviceManager::Instance().StopScan();
+    DeviceManager::Instance().ShutdownReconnectListener();
     PlayerManager::Instance().Shutdown();
     ViGEmManager::Instance().Shutdown();
     ConfigManager::Instance().Save();

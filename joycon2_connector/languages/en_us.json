@@ -38,6 +38,15 @@
     "dash_xbox_warning_cancel": "Cancel",
     "dash_mapping_ds4": "Mapping: DS4",
     "dash_mapping_xbox": "Mapping: Xbox 360",
+    "dash_saved_devices": "Saved Controllers",
+    "dash_saved_waiting": "Waiting to auto-reconnect (wake or press sync)...",
+    "dash_saved_waiting_manual": "Waiting to reconnect (wake or hold sync)...",
+    "dash_saved_connecting": "Reconnecting...",
+    "dash_saved_offline": "Offline",
+    "dash_saved_partial_right": "Right Joy-Con connected, waiting for Left...",
+    "dash_saved_partial_left": "Left Joy-Con connected, waiting for Right...",
+    "dash_reconnect": "Reconnect",
+    "dash_forget": "Forget",
 
     "type_single_joycon": "Single Joy-Con",
     "type_dual_joycon": "Dual Joy-Con",
@@ -141,6 +150,9 @@
 
     "settings_minimize_to_tray": "Minimize to tray on close",
     "settings_minimize_to_tray_hint": "Minimize to system tray instead of exiting when closing the window",
+
+    "settings_auto_reconnect": "Auto-reconnect saved controllers",
+    "settings_auto_reconnect_hint": "Listen for remembered controllers in the background and reconnect automatically when they wake",
 
     "settings_auto_check_update": "Auto check for updates on startup",
     "settings_auto_check_update_hint": "Automatically check for new versions when the program starts",

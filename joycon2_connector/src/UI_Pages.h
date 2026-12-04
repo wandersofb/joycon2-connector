@@ -87,6 +87,7 @@ inline char g_layoutNameBuf[128] = {};
 inline bool g_renamingLayout = false;
 
 inline bool UseXboxBackButtonNames() {
+    auto playersLock = PlayerManager::Instance().LockPlayersList();
     for (auto& player : PlayerManager::Instance().GetProPlayers()) {
         if (player.type == ControllerType::ProController) {
             return player.isXboxModeFlag->load(std::memory_order_relaxed);
@@ -627,8 +628,16 @@ inline void RenderDashboard() {
 
     auto& pm = PlayerManager::Instance();
     int total = pm.GetPlayerCount();
+    auto savedDevices = ConfigManager::Instance().GetSavedDevicesCopy();
+    std::vector<SavedDevice> offlineSaved;
+    offlineSaved.reserve(savedDevices.size());
+    for (const auto& dev : savedDevices) {
+        if (!pm.IsSavedDeviceConnected(dev)) {
+            offlineSaved.push_back(dev);
+        }
+    }
 
-    if (total == 0) {
+    if (total == 0 && offlineSaved.empty()) {
         // Empty state
         ImGui::Spacing(); ImGui::Spacing(); ImGui::Spacing();
         float avail = ImGui::GetContentRegionAvail().x;
@@ -644,8 +653,12 @@ inline void RenderDashboard() {
         textSize = ImGui::CalcTextSize(hintText);
         ImGui::SetCursorPosX(S(24) + centerX - textSize.x * 0.5f);
         ImGui::TextColored(UITheme::TextTertiary, "%s", hintText);
-    } else {
+    }
+    if (total > 0) {
         // Device cards
+        int pendingDisconnectGlobalIdx = -1;
+        {
+        auto playersLock = pm.LockPlayersList();
         int playerIndex = 1;
 
         // Single Joy-Con players
@@ -681,7 +694,7 @@ inline void RenderDashboard() {
             }
             ImGui::SameLine();
             if (DangerButton(T("dash_disconnect"))) {
-                pm.RemovePlayerByGlobalIndex(i);
+                pendingDisconnectGlobalIdx = i;
                 ImGui::PopID();
                 EndCard();
                 break;
@@ -759,7 +772,7 @@ inline void RenderDashboard() {
             ImGui::SameLine();
             int globalIdx = (int)pm.GetSinglePlayers().size() + i;
             if (DangerButton(T("dash_disconnect"))) {
-                pm.RemovePlayerByGlobalIndex(globalIdx);
+                pendingDisconnectGlobalIdx = globalIdx;
                 ImGui::PopID();
                 EndCard();
                 break;
@@ -845,7 +858,7 @@ inline void RenderDashboard() {
             ImGui::SameLine();
             int globalIdx = (int)pm.GetSinglePlayers().size() + (int)pm.GetDualPlayers().size() + i;
             if (DangerButton(T("dash_disconnect"))) {
-                pm.RemovePlayerByGlobalIndex(globalIdx);
+                pendingDisconnectGlobalIdx = globalIdx;
                 ImGui::PopID();
                 EndCard();
                 break;
@@ -894,6 +907,129 @@ inline void RenderDashboard() {
             ImGui::Spacing();
             playerIndex++;
         }
+        }
+        if (pendingDisconnectGlobalIdx >= 0) {
+            pm.RemovePlayerByGlobalIndex(pendingDisconnectGlobalIdx);
+        }
+    }
+
+    if (!offlineSaved.empty()) {
+        if (total > 0) ImGui::Spacing();
+        SectionLabel(T("dash_saved_devices"));
+
+        uint64_t pendingReconnectAddr = 0;
+        uint64_t pendingCancelAddr = 0;
+        uint64_t pendingDisconnectPartialAddr = 0;
+        uint64_t pendingForgetAddr = 0;
+
+        ImGui::PushID("saved_devices");
+        for (size_t i = 0; i < offlineSaved.size(); ++i) {
+            const auto& dev = offlineSaved[i];
+            SavedDeviceState state = pm.GetSavedDeviceState(dev);
+            bool manualTarget = pm.IsManualReconnectTarget(dev.bleAddress);
+            bool isPartial = (state == SavedDeviceState::PartialRightConnected ||
+                              state == SavedDeviceState::PartialLeftConnected);
+
+            ImGui::PushID(static_cast<int>(i));
+            BeginCard(0, 0);
+
+            ImVec2 iconPos = ImGui::GetCursorScreenPos();
+            DrawControllerIcon(dev.controllerType, iconPos, 1.2f, ImGui::GetColorU32(UITheme::TextTertiary));
+            float iconW = (dev.controllerType == ControllerType::SingleJoyCon) ? S(28)
+                : (dev.controllerType == ControllerType::DualJoyCon ? S(44) : S(52));
+            float iconH = (dev.controllerType == ControllerType::ProController ||
+                           dev.controllerType == ControllerType::NSOGCController) ? S(44) : S(52);
+            ImGui::Dummy(ImVec2(iconW, iconH));
+            ImGui::SameLine();
+
+            ImGui::BeginGroup();
+            const char* typeName = T("type_single_joycon");
+            if (dev.controllerType == ControllerType::DualJoyCon) typeName = T("type_dual_joycon");
+            else if (dev.controllerType == ControllerType::ProController) typeName = T("type_pro");
+            else if (dev.controllerType == ControllerType::NSOGCController) typeName = T("type_nso_gc");
+            ImGui::Text("%s", typeName);
+
+            bool xboxMode = ConfigManager::Instance().GetDeviceSettings(dev.bleAddress).useXboxEmulation;
+            const char* mappingStr = xboxMode ? T("dash_mapping_xbox") : T("dash_mapping_ds4");
+            if (dev.controllerType == ControllerType::SingleJoyCon) {
+                ImGui::TextColored(UITheme::TextSecondary, "%s  |  %s: %s",
+                    mappingStr,
+                    dev.side == JoyConSide::Left ? T("dash_side_left") : T("dash_side_right"),
+                    dev.orientation == JoyConOrientation::Upright ? T("dash_orient_upright") : T("dash_orient_sideways"));
+            } else if (dev.controllerType == ControllerType::DualJoyCon) {
+                const char* gyroName = T("dash_gyro_right");
+                if (dev.gyroSource == GyroSource::Left) gyroName = T("dash_gyro_left");
+                else if (dev.gyroSource == GyroSource::Both) gyroName = T("dash_gyro_both");
+                ImGui::TextColored(UITheme::TextSecondary, "%s  |  %s: %s",
+                    mappingStr, T("dash_gyro_source"), gyroName);
+            } else {
+                ImGui::TextColored(UITheme::TextSecondary, "%s", mappingStr);
+            }
+
+            if (dev.controllerType == ControllerType::DualJoyCon && dev.secondaryBleAddress != 0) {
+                ImGui::TextColored(UITheme::TextTertiary, "%s (%s) / %s (%s)",
+                    FormatBleAddress(dev.bleAddress).c_str(), T("dash_side_right"),
+                    FormatBleAddress(dev.secondaryBleAddress).c_str(), T("dash_side_left"));
+            } else {
+                ImGui::TextColored(UITheme::TextTertiary, "%s", FormatBleAddress(dev.bleAddress).c_str());
+            }
+
+            if (state == SavedDeviceState::Connecting) {
+                Spinner("##reconn_spin", S(6), S(2), ImGui::GetColorU32(UITheme::Primary));
+                ImGui::SameLine();
+                ImGui::TextColored(UITheme::Primary, "%s", T("dash_saved_connecting"));
+            } else if (state == SavedDeviceState::PartialRightConnected) {
+                ImGui::TextColored(UITheme::Warning, "%s", T("dash_saved_partial_right"));
+            } else if (state == SavedDeviceState::PartialLeftConnected) {
+                ImGui::TextColored(UITheme::Warning, "%s", T("dash_saved_partial_left"));
+            } else if (state == SavedDeviceState::WaitingReconnect) {
+                ImGui::TextColored(UITheme::Primary, "%s",
+                    T(manualTarget ? "dash_saved_waiting_manual" : "dash_saved_waiting"));
+            } else {
+                ImGui::TextColored(UITheme::TextTertiary, "%s", T("dash_saved_offline"));
+            }
+            ImGui::EndGroup();
+
+            const char* actionLabel = isPartial ? T("dash_disconnect")
+                : (manualTarget ? T("add_cancel") : T("dash_reconnect"));
+            const char* forgetLabel = T("dash_forget");
+            float actionW = ImGui::CalcTextSize(actionLabel).x + S(48);
+            float forgetW = ImGui::CalcTextSize(forgetLabel).x + S(48);
+            float buttonsWidth = actionW + S(8) + forgetW;
+            float groupRightX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+            float targetX = ImGui::GetContentRegionAvail().x - buttonsWidth;
+            if (targetX > groupRightX + S(12)) {
+                ImGui::SameLine(targetX);
+            }
+
+            if (isPartial) {
+                if (DangerButton(actionLabel)) {
+                    pendingDisconnectPartialAddr = dev.bleAddress;
+                }
+            } else if (manualTarget) {
+                if (SecondaryButton(actionLabel)) {
+                    pendingCancelAddr = dev.bleAddress;
+                }
+            } else {
+                if (PrimaryButton(actionLabel)) {
+                    pendingReconnectAddr = dev.bleAddress;
+                }
+            }
+            ImGui::SameLine(0, S(8));
+            if (SecondaryButton(forgetLabel)) {
+                pendingForgetAddr = dev.bleAddress;
+            }
+
+            EndCard();
+            ImGui::PopID();
+            ImGui::Spacing();
+        }
+        ImGui::PopID();
+
+        if (pendingReconnectAddr != 0) pm.StartManualReconnect(pendingReconnectAddr);
+        if (pendingCancelAddr != 0) pm.CancelManualReconnect(pendingCancelAddr);
+        if (pendingDisconnectPartialAddr != 0) pm.DisconnectPartialDual(pendingDisconnectPartialAddr);
+        if (pendingForgetAddr != 0) pm.ForgetSavedDevice(pendingForgetAddr);
     }
 
     // ---- Xbox emulation warning modal ----
@@ -1234,7 +1370,7 @@ inline void RenderAddDevice(int& activePage) {
                         g_wizard.PublishCompletion(generation, { false, false, std::move(result.error) });
                         APP_LOG_WARNING("Left Joy-Con scan ended with %s", ScanStateName(state));
                     }
-                });
+                }, PlayerManager::Instance().GetPendingDualRightAddress());
                 if (!started) {
                     g_wizard.PublishCompletion(generation, { false, false,
                         { ConnectionErrorKind::ScanFailed, ConnectionErrorStage::StartScan,
@@ -1499,10 +1635,13 @@ inline void RenderMouseSettings() {
     ImGui::SameLine();
 
     int currentMode = 0;
-    for (auto& sp : PlayerManager::Instance().GetSinglePlayers()) {
-        if (sp->side == JoyConSide::Right) {
-            currentMode = sp->mouseMode;
-            break;
+    {
+        auto playersLock = PlayerManager::Instance().LockPlayersList();
+        for (auto& sp : PlayerManager::Instance().GetSinglePlayers()) {
+            if (sp->side == JoyConSide::Right) {
+                currentMode = sp->mouseMode;
+                break;
+            }
         }
     }
     const char* modeKeys[] = { "mouse_mode_off", "mouse_mode_fast", "mouse_mode_normal", "mouse_mode_slow" };
@@ -1576,6 +1715,28 @@ inline void RenderSettings() {
         ConfigManager::Instance().Save();
     }
     ImGui::TextColored(UITheme::TextTertiary, "%s", T("settings_minimize_to_tray_hint"));
+
+    EndCard();
+
+    ImGui::Spacing(); ImGui::Spacing();
+
+    // ---- Auto-reconnect card ----
+    BeginCard();
+
+    bool autoReconnect = false;
+    {
+        std::lock_guard<std::mutex> lock(ConfigManager::Instance().configMutex);
+        autoReconnect = ConfigManager::Instance().config.autoReconnect;
+    }
+    if (ImGui::Checkbox(T("settings_auto_reconnect"), &autoReconnect)) {
+        {
+            std::lock_guard<std::mutex> lock(ConfigManager::Instance().configMutex);
+            ConfigManager::Instance().config.autoReconnect = autoReconnect;
+        }
+        ConfigManager::Instance().Save();
+        PlayerManager::Instance().SyncReconnectListener();
+    }
+    ImGui::TextColored(UITheme::TextTertiary, "%s", T("settings_auto_reconnect_hint"));
 
     EndCard();
 

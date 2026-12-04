@@ -38,6 +38,15 @@
     "dash_xbox_warning_cancel": "取消",
     "dash_mapping_ds4": "映射: DS4",
     "dash_mapping_xbox": "映射: Xbox 360",
+    "dash_saved_devices": "已记住的手柄",
+    "dash_saved_waiting": "等待自动重连（按下手柄任意键或同步键唤醒）...",
+    "dash_saved_waiting_manual": "正在等待重连（按手柄同步键或唤醒）...",
+    "dash_saved_connecting": "正在重连...",
+    "dash_saved_offline": "离线",
+    "dash_saved_partial_right": "右 Joy-Con 已连接，等待左 Joy-Con...",
+    "dash_saved_partial_left": "左 Joy-Con 已连接，等待右 Joy-Con...",
+    "dash_reconnect": "重连",
+    "dash_forget": "忘记设备",
 
     "type_single_joycon": "单 Joy-Con",
     "type_dual_joycon": "双 Joy-Con",
@@ -141,6 +150,9 @@
 
     "settings_minimize_to_tray": "关闭时最小化到托盘",
     "settings_minimize_to_tray_hint": "关闭窗口时最小化到系统托盘而非退出程序",
+
+    "settings_auto_reconnect": "自动重连已记住的手柄",
+    "settings_auto_reconnect_hint": "在后台监听已保存的手柄并在其唤醒时自动重连（无需重复添加）",
 
     "settings_auto_check_update": "启动时自动检查更新",
     "settings_auto_check_update_hint": "程序启动时自动检查是否有新版本",
